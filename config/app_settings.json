@@ -1,0 +1,36 @@
+{
+  "workspace_root": ".",
+  "paths": {
+    "input_workbook": "input/centralino_settimana.xlsx",
+    "state_csv": "data/stato_persone.csv",
+    "fairness_config": "config/config_fairness.json",
+    "output_csv_dir": "output/csv",
+    "review_workbook": "output/review/review_settimana.xlsx",
+    "final_report": "output/final/report_settimana_finale.xlsx",
+    "archive_dir": "archive",
+    "logs_dir": "logs"
+  },
+  "review_workbook_settings": {
+    "selection_sheet": "Selezione_Umana",
+    "preview_sheet": "Vista_Preview",
+    "instructions_sheet": "Istruzioni",
+    "options_sheet": "Supporto_Opzioni",
+    "selection_column": "scelta_finale"
+  },
+  "runtime": {
+    "create_missing_directories": true,
+    "backup_state_before_promote": true,
+    "copy_review_to_archive": true,
+    "copy_final_report_to_archive": true,
+    "overwrite_outputs": true
+  },
+  "archive": {
+    "state_backups_dir": "archive/state_backups",
+    "review_snapshots_dir": "archive/review_snapshots",
+    "final_reports_dir": "archive/final_reports"
+  },
+  "logging": {
+    "run_log_file": "logs/run.log",
+    "lock_file": "logs/RUNNING.lock"
+  }
+}

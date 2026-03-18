@@ -1,0 +1,28 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Local debugging / build
+/debug/
+/dist/
+/build/pyinstaller_work/
+/build/specs/
+
+# Generated operational artifacts
+/output/csv/*
+!/output/csv/.gitkeep
+/output/review/*
+!/output/review/.gitkeep
+/output/final/*
+!/output/final/.gitkeep
+/archive/state_backups/*
+!/archive/state_backups/.gitkeep
+/archive/review_snapshots/*
+!/archive/review_snapshots/.gitkeep
+/archive/final_reports/*
+!/archive/final_reports/.gitkeep
+/logs/*
+!/logs/.gitkeep
+/exe/*.exe

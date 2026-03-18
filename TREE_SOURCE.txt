@@ -1,0 +1,22 @@
+centralino-fair/
+├── src/
+├── config/
+├── data/
+├── docs/
+├── build/
+├── input/
+├── output/
+│   ├── csv/
+│   ├── review/
+│   └── final/
+├── archive/
+│   ├── state_backups/
+│   ├── review_snapshots/
+│   └── final_reports/
+├── logs/
+├── exe/
+├── requirements.txt
+├── requirements-build.txt
+├── build_exes.ps1
+├── README.md
+└── README_OPERATIVO.txt
