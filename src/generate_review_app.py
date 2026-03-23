@@ -1,13 +1,7 @@
+
 from __future__ import annotations
 
-"""Launcher for Centralino review generation.
-
-This script is meant to be packaged as a standalone Windows executable.
-It reads ``config/app_settings.json`` from the installed workspace,
-runs the fairness engine, and then builds the human review workbook.
-
-Designed for a fixed local workspace layout.
-"""
+"""Launcher for Centralino review generation (V3)."""
 
 from pathlib import Path
 import json
@@ -17,10 +11,8 @@ import sys
 import traceback
 from datetime import datetime
 
-# Runtime imports from the existing project modules.
 from fairness_engine import run_engine
-from build_review_workbook import build_review_workbook
-
+from build_review_workbook import build_workbook
 
 APP_NAME = "CentralinoFair - Genera Revisione"
 
@@ -36,16 +28,11 @@ def _candidate_workspace_roots() -> list[Path]:
     script_dir = Path(__file__).resolve().parent
     cwd = Path.cwd().resolve()
 
-    # Common layouts:
-    # 1) workspace_root/exe/<exe>
-    # 2) workspace_root/src/<script>.py
-    # 3) workspace_root/<script>.py
     for base in [exe_dir, script_dir, cwd]:
         candidates.append(base)
         candidates.append(base.parent)
         candidates.append(base.parent.parent)
 
-    # Deduplicate while preserving order.
     seen = set()
     ordered: list[Path] = []
     for c in candidates:
@@ -83,11 +70,10 @@ def ensure_directories(workspace_root: Path, settings: dict) -> None:
         workspace_root / archive.get("state_backups_dir", "archive/state_backups"),
         workspace_root / archive.get("review_snapshots_dir", "archive/review_snapshots"),
         workspace_root / archive.get("final_reports_dir", "archive/final_reports"),
-        workspace_root / logging.get("run_log_file", "logs/run.log").__str__(),
-        workspace_root / logging.get("lock_file", "logs/RUNNING.lock").__str__(),
+        workspace_root / logging.get("run_log_file", "logs/run.log"),
+        workspace_root / logging.get("lock_file", "logs/RUNNING.lock"),
     ]
 
-    # For log/lock, create their parents.
     for path in required:
         p = Path(path)
         target = p if p.suffix == "" else p.parent
@@ -124,6 +110,9 @@ class RunLock:
 
 
 def archive_previous_review_if_exists(workspace_root: Path, settings: dict) -> None:
+    if not settings.get("runtime", {}).get("copy_review_to_archive", True):
+        return
+
     review_path = workspace_root / settings["paths"]["review_workbook"]
     archive_dir = workspace_root / settings.get("archive", {}).get("review_snapshots_dir", "archive/review_snapshots")
     if review_path.exists():
@@ -155,8 +144,7 @@ def main() -> int:
 
         with RunLock(workspace_root, settings):
             write_log(workspace_root, settings, f"{APP_NAME} - START")
-            if settings.get("runtime", {}).get("copy_review_to_archive", True):
-                archive_previous_review_if_exists(workspace_root, settings)
+            archive_previous_review_if_exists(workspace_root, settings)
 
             run_engine(
                 workbook_path=workbook_path,
@@ -166,9 +154,9 @@ def main() -> int:
                 sheet_name=None,
             )
 
-            build_review_workbook(
-                recommendation_csv=output_csv_dir / "raccomandazione_settimana.csv",
-                review_options_csv=output_csv_dir / "review_options_per_slot.csv",
+            build_workbook(
+                recommendations=__import__("build_review_workbook").load_recommendations(output_csv_dir / "raccomandazione_settimana.csv"),
+                review_options=__import__("build_review_workbook").load_review_options(output_csv_dir / "review_options_per_slot.csv"),
                 output_xlsx=review_workbook,
             )
 
@@ -184,7 +172,6 @@ def main() -> int:
         return 0
 
     except Exception as exc:
-        root = None
         try:
             root = find_workspace_root()
             settings = load_app_settings(root)

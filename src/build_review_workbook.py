@@ -1,21 +1,23 @@
+
 from __future__ import annotations
 
-"""Build the human-review Excel workbook for Centralino weekly assignments.
+"""
+Build the human-review Excel workbook for Centralino weekly assignments (V3).
 
-V2.1 fixes an important UX bug from V2:
-    - ``Vista_Preview`` is no longer a static snapshot;
-    - for every slot that requires human coverage, the preview cell now points
-      directly to ``Selezione_Umana!scelta_finale``;
-    - conditional formatting is used so that colors also react to the updated
-      selection after the human edits the workbook and saves it.
-
-This means the coordinator can:
-1. open ``review_settimana.xlsx``;
-2. change dropdown choices in ``Selezione_Umana``;
-3. immediately see the weekly visual preview update inside the same workbook.
-
-The parser contract is unchanged. The fairness-engine contract is unchanged.
-Only the review workbook builder evolves.
+Key V3 changes
+--------------
+1. Human review now happens DIRECTLY in the overview sheet (`Vista_Preview`).
+   The coordinator edits the weekly schedule itself via dropdown cells.
+2. `Selezione_Umana` remains as a technical mirror sheet so downstream logic can
+   still consume a tabular representation of the human choices with minimal
+   disruption. Its `scelta_finale` cells mirror the overview cells by formula.
+3. Special events are valid dropdown choices in every human-covered slot:
+   - Tertulia con Ospite
+   - JUMP
+   - Festeggiamento
+   - Evento Speciale
+4. All special events share the same color family.
+5. The parser contract remains unchanged.
 """
 
 from dataclasses import dataclass
@@ -30,6 +32,7 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.formatting.rule import FormulaRule
+from openpyxl.workbook.properties import CalcProperties
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +75,12 @@ REQUIRED_REVIEW_OPTION_COLUMNS = {
 
 SCOPERTO_LABEL = "SCOPERTO"
 FRANCELIZ_LABEL = "FRANCELIZ"
+SPECIAL_EVENT_LABELS = [
+    "Tertulia con Ospite",
+    "JUMP",
+    "Festeggiamento",
+    "Evento Speciale",
+]
 
 DAY_ORDER_FALLBACK = {
     "Lunedì": 0,
@@ -104,14 +113,19 @@ SELECTION_HEADERS = [
     "opzione_4",
     "scelta_finale",
     "note",
+    "evento_speciale_1",
+    "evento_speciale_2",
+    "evento_speciale_3",
+    "evento_speciale_4",
+    "preview_cell_ref",
 ]
 SELECTION_COLS = {name: idx + 1 for idx, name in enumerate(SELECTION_HEADERS)}
 SCELTA_FINALE_COL_LETTER = get_column_letter(SELECTION_COLS["scelta_finale"])
 
-
 # ---------------------------------------------------------------------------
 # Lightweight row models
 # ---------------------------------------------------------------------------
+
 
 @dataclass(frozen=True)
 class RecommendationRecord:
@@ -158,7 +172,6 @@ def _parse_boolish(value: str) -> bool:
     return str(value).strip().lower() in {"1", "true", "vero", "yes", "si", "sì"}
 
 
-
 def _load_csv_rows(csv_path: str | Path) -> Tuple[List[dict], List[str]]:
     csv_path = Path(csv_path)
     if not csv_path.exists():
@@ -169,7 +182,6 @@ def _load_csv_rows(csv_path: str | Path) -> Tuple[List[dict], List[str]]:
         fieldnames = list(reader.fieldnames or [])
         rows = list(reader)
     return rows, fieldnames
-
 
 
 def load_recommendations(csv_path: str | Path) -> List[RecommendationRecord]:
@@ -196,10 +208,8 @@ def load_recommendations(csv_path: str | Path) -> List[RecommendationRecord]:
                 scelta_predefinita=row["scelta_predefinita"].strip(),
             )
         )
-
     out.sort(key=lambda r: r.slot_global_id)
     return out
-
 
 
 def load_review_options(csv_path: str | Path) -> List[ReviewOptionRecord]:
@@ -234,7 +244,6 @@ def load_review_options(csv_path: str | Path) -> List[ReviewOptionRecord]:
                 note=row["note"].strip(),
             )
         )
-
     out.sort(key=lambda r: r.slot_global_id)
     return out
 
@@ -257,35 +266,43 @@ def validate_review_inputs(
     extra_in_review = sorted(review_ids - recommendation_ids_requiring_coverage)
 
     messages: List[str] = []
+
     if missing_in_review:
         messages.append(
-            "These slots require coverage in raccomandazione_settimana.csv but are missing in review_options_per_slot.csv: "
-            + ", ".join(missing_in_review)
+            "These slots require coverage in raccomandazione_settimana.csv but are "
+            "missing in review_options_per_slot.csv: " + ", ".join(missing_in_review)
         )
     if extra_in_review:
         messages.append(
-            "These slots appear in review_options_per_slot.csv but do not require coverage in raccomandazione_settimana.csv: "
-            + ", ".join(extra_in_review)
+            "These slots appear in review_options_per_slot.csv but do not require "
+            "coverage in raccomandazione_settimana.csv: " + ", ".join(extra_in_review)
         )
 
     for row in review_options:
-        options = [row.opzione_1, row.opzione_2, row.opzione_3, row.opzione_4]
-        if row.opzione_4 != SCOPERTO_LABEL:
-            messages.append(
-                f"Slot {row.slot_id} does not reserve opzione_4 for '{SCOPERTO_LABEL}'."
-            )
-
-        compact_valid_options = [opt for opt in options if opt]
-        if row.scelta_predefinita not in compact_valid_options:
-            messages.append(
-                f"Slot {row.slot_id} has invalid scelta_predefinita '{row.scelta_predefinita}'."
-            )
-
-        non_empty_human_options = [opt for opt in options[:-1] if opt]
-        duplicates = {opt for opt in non_empty_human_options if non_empty_human_options.count(opt) > 1}
+        base_human_options = [
+            row.opzione_1.strip(),
+            row.opzione_2.strip(),
+            row.opzione_3.strip(),
+            row.opzione_4.strip(),
+        ]
+        non_empty_human_options = [
+            opt for opt in base_human_options if opt and opt != SCOPERTO_LABEL
+        ]
+        duplicates = {
+            opt
+            for opt in non_empty_human_options
+            if non_empty_human_options.count(opt) > 1
+        }
         if duplicates:
             messages.append(
                 f"Slot {row.slot_id} contains duplicated human options: {sorted(duplicates)}"
+            )
+
+        allowed_choices = [opt for opt in base_human_options if opt] + SPECIAL_EVENT_LABELS
+        if row.scelta_predefinita not in allowed_choices:
+            messages.append(
+                f"Slot {row.slot_id} has invalid scelta_predefinita "
+                f"'{row.scelta_predefinita}'."
             )
 
     if messages:
@@ -298,13 +315,18 @@ def validate_review_inputs(
 
 THIN_GREY = Side(style="thin", color="CFCFCF")
 BORDER_ALL = Border(left=THIN_GREY, right=THIN_GREY, top=THIN_GREY, bottom=THIN_GREY)
+
 HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
 SUBHEADER_FILL = PatternFill("solid", fgColor="D9EAF7")
+
 FRANCELIZ_FILL = PatternFill("solid", fgColor="DDEBF7")
 ASSIGNED_FILL = PatternFill("solid", fgColor="E2F0D9")
 SCOPERTO_FILL = PatternFill("solid", fgColor="FCE4D6")
+SPECIAL_EVENT_FILL = PatternFill("solid", fgColor="EADCF8")
+EDITABLE_FILL = PatternFill("solid", fgColor="FFF2CC")
 NOTE_FILL = PatternFill("solid", fgColor="FFF2CC")
+
 CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
 LEFT_WRAP = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
@@ -317,14 +339,14 @@ def style_header_row(ws, row_idx: int) -> None:
         cell.border = BORDER_ALL
 
 
-
 def apply_table_borders(ws, min_row: int, max_row: int, min_col: int, max_col: int) -> None:
-    for row in ws.iter_rows(min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col):
+    for row in ws.iter_rows(
+        min_row=min_row, max_row=max_row, min_col=min_col, max_col=max_col
+    ):
         for cell in row:
             cell.border = BORDER_ALL
             if cell.row > min_row:
                 cell.alignment = CENTER
-
 
 
 def autosize_columns(ws, min_col: int = 1, max_col: int | None = None) -> None:
@@ -338,7 +360,7 @@ def autosize_columns(ws, min_col: int = 1, max_col: int | None = None) -> None:
             except Exception:
                 cell_len = 0
             max_len = max(max_len, cell_len)
-        ws.column_dimensions[column_letter].width = min(max(max_len + 2, 10), 30)
+        ws.column_dimensions[column_letter].width = min(max(max_len + 2, 10), 34)
 
 
 # ---------------------------------------------------------------------------
@@ -348,18 +370,19 @@ def autosize_columns(ws, min_col: int = 1, max_col: int | None = None) -> None:
 
 def build_istruzioni_sheet(ws) -> None:
     ws.title = "Istruzioni"
+
     rows = [
-        ("Workbook di revisione umana — Centralino",),
+        ("Workbook di revisione umana — Centralino (V3)",),
         ("",),
-        ("Scopo", "Consentire al responsabile di centralino di scegliere comodamente l'assegnazione finale tra opzioni già validate dal fairness engine."),
-        ("Cosa modificare", "Solo la colonna 'scelta_finale' nel foglio 'Selezione_Umana'."),
-        ("Come modificare", "Usare esclusivamente il menu a tendina. Non scrivere a mano nomi diversi da quelli proposti."),
-        ("Opzioni disponibili", "Per ogni slot: raccomandato, alternativa 1, alternativa 2, oppure SCOPERTO."),
-        ("Vista_Preview", "Si aggiorna automaticamente in base alle scelte nel foglio 'Selezione_Umana'. Se non si aggiorna subito, salvare il file e lasciare che Excel ricalcoli."),
-        ("SCOPERTO", "Selezionarlo solo se si decide consapevolmente di lasciare lo slot senza copertura."),
-        ("Note", "La colonna 'note' è opzionale e serve solo per commenti umani."),
-        ("Passo successivo", "Dopo la revisione, salvare il file ed eseguire conferma_settimana.py sul workbook aggiornato."),
+        ("Scopo", "Consentire al responsabile di centralino di rivedere il planning direttamente nel foglio panoramico settimanale."),
+        ("Cosa modificare", "Modificare direttamente le celle gialle del foglio 'Vista_Preview'."),
+        ("Come modificare", "Usare esclusivamente il menu a tendina presente nelle celle gialle."),
+        ("Scelte possibili", "Ogni slot può essere assegnato a una delle persone proposte, a un evento speciale, oppure lasciato come SCOPERTO."),
+        ("Eventi speciali", "Tertulia con Ospite, JUMP, Festeggiamento, Evento Speciale. Tutti condividono lo stesso colore."),
+        ("Aggiornamento tecnico", "Il foglio 'Selezione_Umana' si aggiorna automaticamente per supportare la conferma del planning."),
+        ("Passo successivo", "Dopo la revisione, salvare il file ed eseguire Centralino_ConfermaEReport.exe."),
     ]
+
     for row in rows:
         ws.append(row)
 
@@ -381,28 +404,46 @@ def build_istruzioni_sheet(ws) -> None:
     ws.freeze_panes = "A3"
 
 
-
-def build_support_sheet(wb: Workbook, review_options: List[ReviewOptionRecord]) -> Dict[str, str]:
+def build_support_sheet(
+    wb: Workbook,
+    review_options: List[ReviewOptionRecord],
+) -> Dict[str, str]:
     ws = wb.create_sheet(title="Supporto_Opzioni")
-    ws.append([
-        "slot_id",
-        "opzione_1",
-        "opzione_2",
-        "opzione_3",
-        "opzione_4",
-        "score_opzione_1",
-        "score_opzione_2",
-        "score_opzione_3",
-        "score_opzione_4",
-    ])
+    ws.append(
+        [
+            "slot_id",
+            "opzione_1",
+            "opzione_2",
+            "opzione_3",
+            "evento_1",
+            "evento_2",
+            "evento_3",
+            "evento_4",
+            "opzione_finale",
+            "score_opzione_1",
+            "score_opzione_2",
+            "score_opzione_3",
+            "score_opzione_4",
+        ]
+    )
     style_header_row(ws, 1)
 
     named_ranges_by_slot: Dict[str, str] = {}
+
     for row_idx, row in enumerate(review_options, start=2):
-        compact_options = [opt for opt in [row.opzione_1, row.opzione_2, row.opzione_3, row.opzione_4] if opt]
+        human_options = [
+            row.opzione_1,
+            row.opzione_2,
+            row.opzione_3,
+        ]
+        human_options = [opt for opt in human_options if opt and opt != SCOPERTO_LABEL]
+
+        compact_options = human_options + SPECIAL_EVENT_LABELS + [SCOPERTO_LABEL]
+
         support_values = [row.slot_id] + compact_options
-        while len(support_values) < 5:
+        while len(support_values) < 9:
             support_values.append("")
+
         support_values += [
             row.score_opzione_1,
             row.score_opzione_2,
@@ -423,212 +464,223 @@ def build_support_sheet(wb: Workbook, review_options: List[ReviewOptionRecord]) 
     return named_ranges_by_slot
 
 
-
-def build_selection_sheet(
-    wb: Workbook,
-    review_options: List[ReviewOptionRecord],
-    named_ranges_by_slot: Dict[str, str],
-) -> Dict[str, int]:
-    """Create Selezione_Umana and return slot_id -> worksheet row index.
-
-    That mapping is the key ingredient for Vista_Preview V2.1: each preview cell
-    can point directly to the corresponding scelta_finale cell in the selection
-    sheet, instead of freezing a static textual snapshot.
-    """
-    ws = wb.create_sheet(title="Selezione_Umana")
-    ws.append(SELECTION_HEADERS)
-    style_header_row(ws, 1)
-
-    dropdown_column_letter = get_column_letter(SELECTION_COLS["scelta_finale"])
-    note_column_letter = get_column_letter(SELECTION_COLS["note"])
-    slot_to_selection_row: Dict[str, int] = {}
-
-    for row_idx, row in enumerate(review_options, start=2):
-        ws.append([
-            row.slot_global_id,
-            row.slot_id,
-            row.giorno,
-            row.ora_inizio,
-            row.ora_fine,
-            row.durata_min,
-            row.opzione_1,
-            row.score_opzione_1,
-            row.opzione_2,
-            row.score_opzione_2,
-            row.opzione_3,
-            row.score_opzione_3,
-            row.opzione_4,
-            row.scelta_predefinita,
-            row.note,
-        ])
-
-        selection_cell = f"{dropdown_column_letter}{row_idx}"
-        note_cell = f"{note_column_letter}{row_idx}"
-        range_name = named_ranges_by_slot[row.slot_id]
-        dv = DataValidation(
-            type="list",
-            formula1=f"={range_name}",
-            allow_blank=False,
-            showErrorMessage=True,
-            errorTitle="Selezione non valida",
-            error="Scegli solo una delle opzioni proposte per questo slot.",
-            promptTitle="Scelta finale",
-            prompt="Usa il menu a tendina. Se necessario, scegli SCOPERTO.",
-        )
-        ws.add_data_validation(dv)
-        dv.add(ws[selection_cell])
-
-        ws[selection_cell].fill = NOTE_FILL
-        ws[note_cell].fill = NOTE_FILL
-        slot_to_selection_row[row.slot_id] = row_idx
-
-    apply_table_borders(ws, 1, ws.max_row, 1, ws.max_column)
-    autosize_columns(ws)
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
-    return slot_to_selection_row
+def _time_slot_key(record: RecommendationRecord) -> Tuple[str, str]:
+    return (record.ora_inizio, record.ora_fine)
 
 
-
-def _preview_formula_for_slot(record: RecommendationRecord, slot_to_selection_row: Dict[str, int]) -> str:
-    """Return the Excel formula/value to place in Vista_Preview.
-
-    Design choice:
-    - FRANCELIZ-covered slots remain static labels because they are not editable;
-    - slots that do not need coverage remain blank;
-    - slots that need coverage point *directly* to Selezione_Umana!scelta_finale.
-
-    This is the core V2.1 bugfix.
-    """
-    if record.coperto_da_franceliz:
-        return FRANCELIZ_LABEL
-    if not record.necessita_copertura:
-        return ""
-
-    selection_row = slot_to_selection_row.get(record.slot_id)
-    if selection_row is None:
-        raise KeyError(
-            f"Preview requested dynamic formula for slot {record.slot_id}, but no matching row was found in Selezione_Umana."
-        )
-    return f"='Selezione_Umana'!${SCELTA_FINALE_COL_LETTER}${selection_row}"
+def _time_slot_label(key: Tuple[str, str]) -> str:
+    return f"{key[0]} - {key[1]}"
 
 
-
-def _apply_preview_conditional_formatting(ws, min_row: int, max_row: int, min_col: int, max_col: int) -> None:
-    """Apply color rules that stay correct after the human edits selections.
-
-    Static fills are not enough because formula results may change after the file
-    has been generated. Conditional formatting lets Excel repaint the grid using
-    the *current* value displayed in each preview cell.
-    """
-    start_col = get_column_letter(min_col)
-    end_col = get_column_letter(max_col)
-    data_range = f"{start_col}{min_row}:{end_col}{max_row}"
-
-    franceliz_rule = FormulaRule(
-        formula=[f'{start_col}{min_row}="{FRANCELIZ_LABEL}"'],
-        stopIfTrue=True,
-        fill=FRANCELIZ_FILL,
+def _sorted_day_names(recommendations: List[RecommendationRecord]) -> List[str]:
+    days = sorted(
+        {r.giorno for r in recommendations},
+        key=lambda d: DAY_ORDER_FALLBACK.get(d, 999),
     )
-    scoperto_rule = FormulaRule(
-        formula=[f'{start_col}{min_row}="{SCOPERTO_LABEL}"'],
-        stopIfTrue=True,
-        fill=SCOPERTO_FILL,
-    )
-    assigned_rule = FormulaRule(
-        formula=[f'AND({start_col}{min_row}<>"",{start_col}{min_row}<>"{FRANCELIZ_LABEL}",{start_col}{min_row}<>"{SCOPERTO_LABEL}")'],
-        stopIfTrue=True,
-        fill=ASSIGNED_FILL,
-    )
+    return days
 
-    ws.conditional_formatting.add(data_range, franceliz_rule)
-    ws.conditional_formatting.add(data_range, scoperto_rule)
-    ws.conditional_formatting.add(data_range, assigned_rule)
 
+def _sorted_time_keys(recommendations: List[RecommendationRecord]) -> List[Tuple[str, str]]:
+    unique = {_time_slot_key(r) for r in recommendations}
+    return sorted(unique, key=lambda t: (t[0], t[1]))
 
 
 def build_preview_sheet(
     wb: Workbook,
     recommendations: List[RecommendationRecord],
-    slot_to_selection_row: Dict[str, int],
-) -> None:
-    ws = wb.create_sheet(title="Vista_Preview")
+    review_options_by_slot: Dict[str, ReviewOptionRecord],
+    named_ranges_by_slot: Dict[str, str],
+) -> Tuple[object, Dict[str, str]]:
+    ws = wb.active
+    ws.title = "Vista_Preview"
 
-    ordered_days = []
-    seen_days = set()
-    for row in recommendations:
-        if row.giorno not in seen_days:
-            ordered_days.append(row.giorno)
-            seen_days.add(row.giorno)
-    ordered_days.sort(key=lambda d: DAY_ORDER_FALLBACK.get(d, 999))
-
-    unique_time_bands: List[Tuple[str, str]] = []
-    seen_bands = set()
-    for row in recommendations:
-        band = (row.ora_inizio, row.ora_fine)
-        if band not in seen_bands:
-            unique_time_bands.append(band)
-            seen_bands.add(band)
-
-    unique_time_bands.sort(key=lambda band: (band[0], band[1]))
-
-    ws.cell(row=1, column=1, value="Fascia oraria")
-    for idx, day in enumerate(ordered_days, start=2):
-        ws.cell(row=1, column=idx, value=day)
-    style_header_row(ws, 1)
-
-    lookup: Dict[Tuple[str, str, str], RecommendationRecord] = {
+    day_names = _sorted_day_names(recommendations)
+    time_keys = _sorted_time_keys(recommendations)
+    rec_by_day_time = {
         (r.giorno, r.ora_inizio, r.ora_fine): r for r in recommendations
     }
 
-    for row_idx, band in enumerate(unique_time_bands, start=2):
-        label = f"{band[0]} - {band[1]}"
-        ws.cell(row=row_idx, column=1, value=label)
-        ws.cell(row=row_idx, column=1).font = Font(bold=True)
+    slot_to_preview_ref: Dict[str, str] = {}
+
+    ws["A1"] = "Centralino — Revisione umana diretta nel planning"
+    ws["A1"].font = Font(bold=True, size=14)
+    ws["A1"].fill = SUBHEADER_FILL
+    ws["A1"].alignment = CENTER
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=1 + len(day_names))
+
+    ws["A2"] = "Orario"
+    for idx, day in enumerate(day_names, start=2):
+        ws.cell(row=2, column=idx, value=day)
+
+    style_header_row(ws, 2)
+
+    for row_idx, time_key in enumerate(time_keys, start=3):
+        ws.cell(row=row_idx, column=1, value=_time_slot_label(time_key))
         ws.cell(row=row_idx, column=1).fill = SUBHEADER_FILL
+        ws.cell(row=row_idx, column=1).font = Font(bold=True)
         ws.cell(row=row_idx, column=1).alignment = CENTER
         ws.cell(row=row_idx, column=1).border = BORDER_ALL
 
-        for col_idx, day in enumerate(ordered_days, start=2):
-            rec = lookup.get((day, band[0], band[1]))
-            if rec is None:
-                value = ""
-            else:
-                value = _preview_formula_for_slot(rec, slot_to_selection_row)
-            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+        for col_idx, day in enumerate(day_names, start=2):
+            cell = ws.cell(row=row_idx, column=col_idx)
             cell.alignment = CENTER
             cell.border = BORDER_ALL
 
+            record = rec_by_day_time.get((day, time_key[0], time_key[1]))
+            if record is None:
+                cell.value = ""
+                continue
+
+            if record.coperto_da_franceliz:
+                cell.value = FRANCELIZ_LABEL
+                cell.fill = FRANCELIZ_FILL
+                continue
+
+            if record.necessita_copertura:
+                review_row = review_options_by_slot[record.slot_id]
+                cell.value = review_row.scelta_predefinita or review_row.opzione_1 or SCOPERTO_LABEL
+                cell.fill = EDITABLE_FILL
+                range_name = named_ranges_by_slot[record.slot_id]
+                dv = DataValidation(
+                    type="list",
+                    formula1=f"={range_name}",
+                    allow_blank=False,
+                    showErrorMessage=True,
+                    errorTitle="Scelta non valida",
+                    error="Scegli solo una delle opzioni proposte per questo slot.",
+                    promptTitle="Scelta finale",
+                    prompt="Usa il menu a tendina direttamente nella griglia.",
+                )
+                ws.add_data_validation(dv)
+                dv.add(cell)
+                slot_to_preview_ref[record.slot_id] = f"'{ws.title}'!{cell.coordinate}"
+            else:
+                # Defensive fallback
+                cell.value = record.stato_slot or ""
+                if str(cell.value).strip().upper() == FRANCELIZ_LABEL:
+                    cell.fill = FRANCELIZ_FILL
+
+    # Conditional formatting for dynamic colors
+    data_start_row = 3
+    data_end_row = ws.max_row
+    data_start_col = 2
+    data_end_col = 1 + len(day_names)
+    grid_range = (
+        f"{get_column_letter(data_start_col)}{data_start_row}:"
+        f"{get_column_letter(data_end_col)}{data_end_row}"
+    )
+
+    # FRANCELIZ
+    ws.conditional_formatting.add(
+        grid_range,
+        FormulaRule(
+            formula=[f'{get_column_letter(data_start_col)}{data_start_row}="{FRANCELIZ_LABEL}"'],
+            stopIfTrue=False,
+            fill=FRANCELIZ_FILL,
+        ),
+    )
+    # SCOPERTO
+    ws.conditional_formatting.add(
+        grid_range,
+        FormulaRule(
+            formula=[f'{get_column_letter(data_start_col)}{data_start_row}="{SCOPERTO_LABEL}"'],
+            stopIfTrue=False,
+            fill=SCOPERTO_FILL,
+        ),
+    )
+    # Special events
+    for label in SPECIAL_EVENT_LABELS:
+        ws.conditional_formatting.add(
+            grid_range,
+            FormulaRule(
+                formula=[f'{get_column_letter(data_start_col)}{data_start_row}="{label}"'],
+                stopIfTrue=False,
+                fill=SPECIAL_EVENT_FILL,
+            ),
+        )
+
+    ws.freeze_panes = "B3"
+    ws.row_dimensions[1].height = 24
+    ws.column_dimensions["A"].width = 17
+    for idx in range(2, 2 + len(day_names)):
+        ws.column_dimensions[get_column_letter(idx)].width = 22
+
+    return ws, slot_to_preview_ref
+
+
+def build_selection_sheet(
+    wb: Workbook,
+    review_options: List[ReviewOptionRecord],
+    slot_to_preview_ref: Dict[str, str],
+) -> None:
+    ws = wb.create_sheet(title="Selezione_Umana")
+    ws.append(SELECTION_HEADERS)
+    style_header_row(ws, 1)
+
+    for row_idx, row in enumerate(review_options, start=2):
+        preview_ref = slot_to_preview_ref.get(row.slot_id, "")
+        selection_formula = f"={preview_ref}" if preview_ref else row.scelta_predefinita
+
+        ws.append(
+            [
+                row.slot_global_id,
+                row.slot_id,
+                row.giorno,
+                row.ora_inizio,
+                row.ora_fine,
+                row.durata_min,
+                row.opzione_1,
+                row.score_opzione_1,
+                row.opzione_2,
+                row.score_opzione_2,
+                row.opzione_3,
+                row.score_opzione_3,
+                row.opzione_4,
+                selection_formula,
+                row.note,
+                SPECIAL_EVENT_LABELS[0],
+                SPECIAL_EVENT_LABELS[1],
+                SPECIAL_EVENT_LABELS[2],
+                SPECIAL_EVENT_LABELS[3],
+                preview_ref,
+            ]
+        )
+
+        # Highlight mirrored choice cell
+        ws[f"{SCELTA_FINALE_COL_LETTER}{row_idx}"].fill = NOTE_FILL
+        ws[f"{SCELTA_FINALE_COL_LETTER}{row_idx}"].number_format = "@"
+
     apply_table_borders(ws, 1, ws.max_row, 1, ws.max_column)
-    _apply_preview_conditional_formatting(ws, min_row=2, max_row=ws.max_row, min_col=2, max_col=ws.max_column)
     autosize_columns(ws)
-    ws.freeze_panes = "B2"
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
+    ws.sheet_state = "hidden"
 
 
-
-def build_review_workbook(
-    recommendation_csv: str | Path,
-    review_options_csv: str | Path,
+def build_workbook(
+    recommendations: List[RecommendationRecord],
+    review_options: List[ReviewOptionRecord],
     output_xlsx: str | Path,
 ) -> None:
-    recommendations = load_recommendations(recommendation_csv)
-    review_options = load_review_options(review_options_csv)
-    validate_review_inputs(recommendations, review_options)
-
     wb = Workbook()
-    default_ws = wb.active
-    build_istruzioni_sheet(default_ws)
-    named_ranges_by_slot = build_support_sheet(wb, review_options)
-    slot_to_selection_row = build_selection_sheet(wb, review_options, named_ranges_by_slot)
-    build_preview_sheet(wb, recommendations, slot_to_selection_row)
 
-    desired_order = [
-        "Istruzioni",
-        "Selezione_Umana",
-        "Vista_Preview",
-        "Supporto_Opzioni",
-    ]
-    wb._sheets = [wb[name] for name in desired_order]
+    # Force Excel recalculation on open/save to keep mirrored sheets synchronized
+    wb.calculation = CalcProperties(calcMode="auto", fullCalcOnLoad=True, forceFullCalc=True)
+
+    build_istruzioni_sheet(wb.create_sheet(title="Istruzioni"))
+    named_ranges_by_slot = build_support_sheet(wb, review_options)
+    review_options_by_slot = {r.slot_id: r for r in review_options}
+    preview_ws, slot_to_preview_ref = build_preview_sheet(
+        wb,
+        recommendations,
+        review_options_by_slot,
+        named_ranges_by_slot,
+    )
+    build_selection_sheet(wb, review_options, slot_to_preview_ref)
+
+    # Move preview to first position, then instructions, then hidden technical sheets
+    wb._sheets.remove(preview_ws)
+    wb._sheets.insert(0, preview_ws)
 
     output_xlsx = Path(output_xlsx)
     output_xlsx.parent.mkdir(parents=True, exist_ok=True)
@@ -640,36 +692,35 @@ def build_review_workbook(
 # ---------------------------------------------------------------------------
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build the human-review Excel workbook from fairness-engine CSV outputs."
+        description="Build the Centralino human-review workbook (V3)."
     )
     parser.add_argument(
         "--recommendation-csv",
         required=True,
-        help="Path to raccomandazione_settimana.csv generated by fairness_engine.py",
+        help="Path to raccomandazione_settimana.csv",
     )
     parser.add_argument(
         "--review-options-csv",
         required=True,
-        help="Path to review_options_per_slot.csv generated by fairness_engine.py",
+        help="Path to review_options_per_slot.csv",
     )
     parser.add_argument(
         "--output-xlsx",
         required=True,
-        help="Path where the review workbook (.xlsx) should be written.",
+        help="Path to the output review workbook (.xlsx)",
     )
-    return parser
-
+    return parser.parse_args()
 
 
 def main() -> None:
-    args = build_arg_parser().parse_args()
-    build_review_workbook(
-        recommendation_csv=args.recommendation_csv,
-        review_options_csv=args.review_options_csv,
-        output_xlsx=args.output_xlsx,
-    )
+    args = parse_args()
+    recommendations = load_recommendations(args.recommendation_csv)
+    review_options = load_review_options(args.review_options_csv)
+    validate_review_inputs(recommendations, review_options)
+    build_workbook(recommendations, review_options, args.output_xlsx)
+    print(f"Review workbook created: {args.output_xlsx}")
 
 
 if __name__ == "__main__":

@@ -1,12 +1,7 @@
+
 from __future__ import annotations
 
-"""Launcher for Centralino confirmation + final report generation.
-
-This script is meant to be packaged as a standalone Windows executable.
-It reads ``config/app_settings.json`` from the installed workspace,
-validates the edited review workbook, promotes the updated historical state,
-and generates the final polished weekly report.
-"""
+"""Launcher for Centralino confirmation + final report generation (V3)."""
 
 from pathlib import Path
 import json
@@ -17,7 +12,7 @@ import traceback
 from datetime import datetime
 
 from conferma_settimana import run_conferma
-from report_settimana import generate_report
+from report_settimana import build_final_report_workbook
 
 APP_NAME = "CentralinoFair - Conferma e Report"
 UPDATED_STATE_FILENAME = "stato_persone_post_conferma.csv"
@@ -75,8 +70,8 @@ def ensure_directories(workspace_root: Path, settings: dict) -> None:
         workspace_root / archive.get("state_backups_dir", "archive/state_backups"),
         workspace_root / archive.get("review_snapshots_dir", "archive/review_snapshots"),
         workspace_root / archive.get("final_reports_dir", "archive/final_reports"),
-        workspace_root / logging.get("run_log_file", "logs/run.log").__str__(),
-        workspace_root / logging.get("lock_file", "logs/RUNNING.lock").__str__(),
+        workspace_root / logging.get("run_log_file", "logs/run.log"),
+        workspace_root / logging.get("lock_file", "logs/RUNNING.lock"),
     ]
     for path in required:
         p = Path(path)
@@ -150,6 +145,7 @@ def main() -> int:
         output_csv_dir = workspace_root / paths["output_csv_dir"]
         review_workbook = workspace_root / paths["review_workbook"]
         final_report = workspace_root / paths["final_report"]
+        final_pdf = final_report.with_suffix(".pdf")
 
         if not workbook_path.exists():
             raise FileNotFoundError(f"Input workbook not found: {workbook_path}")
@@ -180,17 +176,20 @@ def main() -> int:
             else:
                 promoted_path = state_csv
 
-            generate_report(
+            build_final_report_workbook(
                 recommendation_csv=output_csv_dir / "raccomandazione_settimana.csv",
                 applied_csv=output_csv_dir / "applied_assignments.csv",
                 people_summary_csv=output_csv_dir / "people_summary_post_conferma.csv",
-                output_xlsx=final_report,
                 review_selections_csv=output_csv_dir / "review_selections_snapshot.csv",
+                output_xlsx=final_report,
+                output_pdf=final_pdf,
             )
 
             if settings.get("runtime", {}).get("copy_final_report_to_archive", True):
                 archive_dir = workspace_root / settings.get("archive", {}).get("final_reports_dir", "archive/final_reports")
                 archive_existing_file(final_report, archive_dir, "report_settimana_finale")
+                if final_pdf.exists():
+                    archive_existing_file(final_pdf, archive_dir, "report_settimana_finale_pdf")
 
             write_log(
                 workspace_root,
@@ -200,7 +199,9 @@ def main() -> int:
 
         print("Confirmation and final report completed successfully.")
         print(f"Workspace root: {workspace_root}")
-        print(f"Final report: {final_report}")
+        print(f"Final report workbook: {final_report}")
+        if final_pdf.exists():
+            print(f"Final report PDF: {final_pdf}")
         print(f"Historical state promoted to: {state_csv}")
         return 0
 

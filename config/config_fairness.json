@@ -1,12 +1,12 @@
 {
-  "versione_modello": "v1_aggressiva_ma_sensata",
-  "descrizione": "Minimizzazione greedy cronologica con protezione senior aggressiva, penalizzazione giornaliera e penalizzazione per blocchi consecutivi.",
+  "versione_modello": "v3_blocchi_eventi_ready",
+  "descrizione": "Minimizzazione greedy cronologica con protezione senior aggressiva, bonus per blocchi di 2-3 ore, penalizzazione forte per la seconda visita nello stesso giorno e disincentivo per slot isolati di 1 ora.",
   "priorita_minimizzazione": "vince il punteggio piu basso",
   "pesi_categoria": {
     "primo_anno": 1.0,
     "secondo_anno": 0.75
   },
-  "formula_concettuale": "score = ((minuti_accumulati_reali + minuti_simulati_settimana + durata_slot) / peso_categoria) + coeff_giornaliero * minuti_gia_assegnati_oggi + penalita_blocco_consecutivo + penalita_soft_giornata_lunga",
+  "formula_concettuale": "score = ((minuti_accumulati_reali + minuti_simulati_settimana + durata_slot) / peso_categoria) + coeff_giornaliero * minuti_gia_assegnati_oggi + penalita_blocco_consecutivo + penalita_soft_giornata_lunga + penalita_seconda_visita + penalita_blocco_isolato + bonus_estensione_blocco + bonus_blocco_2_3h",
   "parametri": {
     "coeff_giornaliero": 0.4,
     "soglia_blocco_1_min": 120,
@@ -15,19 +15,31 @@
     "penalita_blocco_2": 360,
     "soglia_giornata_soft_min": 180,
     "penalita_giornata_soft": 80,
-    "max_alternative_da_salvare": 2
+    "max_alternative_da_salvare": 2,
+    "soglia_blocco_preferito_min": 120,
+    "soglia_blocco_preferito_max_min": 180,
+    "soglia_blocco_isolato_max_min": 60,
+    "lookahead_slot_contigui": 2,
+    "bonus_estensione_blocco": -70,
+    "bonus_blocco_target_2_3_ore": -110,
+    "bonus_blocco_potenziale_2_3_ore": -60,
+    "penalita_blocco_isolato": 85,
+    "penalita_seconda_visita_stesso_giorno": 950
   },
   "tie_breakers_in_ordine": [
     "minor score",
     "minor carico_effettivo_storico",
+    "minor numero_blocchi_gia_assegnati_oggi",
+    "maggior potenziale di blocco contiguo",
     "minor minuti_assegnati_oggi",
-    "minor lunghezza_blocco_se_assegnato",
     "ordine alfabetico"
   ],
   "regole_operativa": [
     "la disponibilita dichiarata in excel e un vincolo duro",
     "FRANCELIZ definisce gli slot non coperti dal centralinista",
     "durante il barrido settimanale i minuti simulati si aggiornano slot per slot",
-    "l'aggiornamento definitivo dello storico va fatto sui turni finali confermati, non solo sulla raccomandazione automatica"
+    "l'aggiornamento definitivo dello storico va fatto sui turni finali confermati, non solo sulla raccomandazione automatica",
+    "salvo eccezioni inevitabili, una persona dovrebbe fare un solo blocco al giorno",
+    "a parita di equita si preferiscono blocchi coerenti da 2-3 ore rispetto a slot isolati di 1 ora"
   ]
 }

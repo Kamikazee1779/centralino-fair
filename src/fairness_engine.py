@@ -1,28 +1,26 @@
 from __future__ import annotations
 
-"""Greedy fairness engine for weekly Centralino recommendations (V2).
+"""Greedy fairness engine for weekly Centralino recommendations (V3).
 
-V2 keeps the same core modeling ideas as V1:
+V3 keeps the core architecture stable:
 1. deterministic greedy weekly sweep;
-2. clean separation between parser, fairness logic, and historical state;
+2. parser remains the single source of workbook truth;
 3. immediate simulation updates during the weekly run;
-4. configuration-driven fairness parameters.
+4. configuration-driven scoring.
 
-What changes in V2?
--------------------
-The engine now prepares the ground for a future human review workbook.
-Instead of producing only the recommendation CSV used in the old flow,
-V2 also exports a dedicated ``review_options_per_slot.csv`` file containing,
-for every slot that needs human coverage, exactly the choices that the future
-review workbook should expose:
+What V3 changes
+---------------
+This version addresses the operational feedback gathered after field testing:
+- prefer blocks of 2-3 hours over isolated 1-hour assignments;
+- strongly discourage sending the same person twice in the same day;
+- keep blocks extendable when the next contiguous slot(s) make sense;
+- preserve the existing CSV contract so downstream scripts keep working.
 
-- opzione_1 = recommended candidate
-- opzione_2 = alternative 1 (if any)
-- opzione_3 = alternative 2 (if any)
-- opzione_4 = SCOPERTO
-
-This makes the next layer (``build_review_workbook.py``) much easier to build,
-while keeping backward compatibility with the current CSV-based workflow.
+Important design choice
+-----------------------
+This is *not* a global optimizer. It remains a greedy engine, but with richer
+local heuristics. That keeps the codebase and the two-EXE workflow stable while
+substantially improving practical assignment quality.
 """
 
 from dataclasses import dataclass
@@ -38,6 +36,7 @@ from parser_excel import ParseResult, Person, Slot, parse_weekly_workbook
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
+
 
 @dataclass
 class PersonState:
@@ -62,16 +61,23 @@ class CandidateEvaluation:
     projected_effective_load: float
     daily_minutes_before_slot: int
     projected_block_minutes: int
+    future_contiguous_minutes: int
+    projected_total_potential_block_minutes: int
+    daily_blocks_before_slot: int
+    opens_new_daily_block: bool
     block_penalty: float
     day_penalty: float
+    continuity_bonus: float
+    preferred_block_bonus: float
+    isolated_slot_penalty: float
+    second_visit_penalty: float
 
 
 @dataclass(frozen=True)
 class RecommendationRow:
     """Main weekly recommendation row.
 
-    This keeps the legacy CSV-compatible columns while adding explicit option
-    fields that the future review workbook layer can reuse.
+    Keeps the existing CSV contract intact so downstream layers continue to work.
     """
 
     slot_global_id: int
@@ -105,12 +111,7 @@ class RecommendationRow:
 
 @dataclass(frozen=True)
 class ReviewOptionRow:
-    """Compact row explicitly meant for the future human-review workbook.
-
-    Only slots that need human coverage appear here.
-    The file generated from these rows is intentionally easy to convert into
-    per-slot dropdowns in Excel.
-    """
+    """Compact support table for the human-review workbook."""
 
     slot_global_id: int
     slot_id: str
@@ -138,11 +139,38 @@ class ReviewOptionRow:
 # ---------------------------------------------------------------------------
 
 REVIEW_SCOPERTO_LABEL = "SCOPERTO"
-MAX_REVIEW_HUMAN_CHOICES = 3  # recommended + alt1 + alt2
+DEFAULT_MAX_ALTERNATIVES = 2
+
+DEFAULT_PARAMS = {
+    # Existing V2 parameters
+    "coeff_giornaliero": 0.4,
+    "soglia_blocco_1_min": 120,
+    "penalita_blocco_1": 120,
+    "soglia_blocco_2_min": 180,
+    "penalita_blocco_2": 360,
+    "soglia_giornata_soft_min": 180,
+    "penalita_giornata_soft": 80,
+    "max_alternative_da_salvare": 2,
+    # New V3 parameters
+    "soglia_blocco_preferito_min": 120,
+    "soglia_blocco_preferito_max_min": 180,
+    "soglia_blocco_isolato_max_min": 60,
+    "lookahead_slot_contigui": 2,
+    "bonus_estensione_blocco": -70,
+    "bonus_blocco_target_2_3_ore": -110,
+    "bonus_blocco_potenziale_2_3_ore": -60,
+    "penalita_blocco_isolato": 85,
+    "penalita_seconda_visita_stesso_giorno": 950,
+}
 
 
 def load_fairness_config(config_path: str | Path) -> dict:
-    """Load fairness parameters from JSON and validate required keys."""
+    """Load fairness parameters from JSON and validate required keys.
+
+    V3 accepts the original V2 config and transparently backfills new V3 keys
+    with safe defaults. This keeps the migration minimally intrusive while still
+    allowing explicit tuning in ``config_fairness.json``.
+    """
     config_path = Path(config_path)
     if not config_path.exists():
         raise FileNotFoundError(f"Fairness config not found: {config_path}")
@@ -165,20 +193,14 @@ def load_fairness_config(config_path: str | Path) -> dict:
             f"Config is missing category weights for: {sorted(missing_categories)}"
         )
 
-    required_param_keys = {
-        "coeff_giornaliero",
-        "soglia_blocco_1_min",
-        "penalita_blocco_1",
-        "soglia_blocco_2_min",
-        "penalita_blocco_2",
-        "soglia_giornata_soft_min",
-        "penalita_giornata_soft",
-        "max_alternative_da_salvare",
-    }
+    for key, value in DEFAULT_PARAMS.items():
+        params.setdefault(key, value)
+
+    required_param_keys = set(DEFAULT_PARAMS)
     missing_params = required_param_keys - set(params)
     if missing_params:
         raise ValueError(
-            f"Config is missing required parameters: {sorted(missing_params)}"
+            f"Config is missing required parameters after default merge: {sorted(missing_params)}"
         )
 
     return config
@@ -298,6 +320,13 @@ def validate_state_matches_parser(parsed_people: Iterable[Person], state: Dict[s
 # ---------------------------------------------------------------------------
 
 
+def _is_same_day_contiguous(previous_slot: Optional[Slot], slot: Slot) -> bool:
+    if previous_slot is None:
+        return False
+    return previous_slot.day == slot.day and previous_slot.end_time == slot.start_time
+
+
+
 def _projected_block_minutes_if_assigned(
     slot: Slot,
     previous_assigned_slot_by_person: Dict[str, Optional[Slot]],
@@ -306,14 +335,48 @@ def _projected_block_minutes_if_assigned(
 ) -> int:
     """Return the projected consecutive block length if this person gets the slot."""
     previous_slot = previous_assigned_slot_by_person.get(person_name)
-    if previous_slot is None:
-        return slot.duration_minutes
-
-    is_same_day = previous_slot.day == slot.day
-    is_contiguous = previous_slot.end_time == slot.start_time
-    if is_same_day and is_contiguous:
+    if _is_same_day_contiguous(previous_slot, slot):
         return current_block_minutes_by_person.get(person_name, 0) + slot.duration_minutes
     return slot.duration_minutes
+
+
+
+def _future_contiguous_minutes_if_candidate_keeps_going(
+    ordered_slots: List[Slot],
+    slot_index: int,
+    slot: Slot,
+    person_name: str,
+    parsed: ParseResult,
+    params: dict,
+) -> int:
+    """Estimate immediate contiguous future minutes for the same candidate.
+
+    This is a *lookahead heuristic*, not a commitment. We only inspect the next
+    contiguous slots of the same day that:
+    - still require human coverage;
+    - are declared available for the candidate.
+
+    The goal is to reward assignments that naturally open or extend a 2-3h block.
+    """
+    max_lookahead_slots = int(params.get("lookahead_slot_contigui", 2))
+    future_minutes = 0
+    previous = slot
+
+    for next_index in range(slot_index + 1, min(len(ordered_slots), slot_index + 1 + max_lookahead_slots)):
+        nxt = ordered_slots[next_index]
+        if nxt.day != slot.day:
+            break
+        if previous.end_time != nxt.start_time:
+            break
+        if parsed.franceliz_coverage.get(nxt.slot_id, False):
+            break
+        if not parsed.availability[person_name][nxt.slot_id]:
+            break
+
+        future_minutes += nxt.duration_minutes
+        previous = nxt
+
+    return future_minutes
 
 
 
@@ -333,10 +396,72 @@ def _day_penalty(daily_minutes_before_slot: int, params: dict) -> float:
 
 
 
+def _continuity_bonus(is_contiguous_extension: bool, params: dict) -> float:
+    return float(params["bonus_estensione_blocco"]) if is_contiguous_extension else 0.0
+
+
+
+def _preferred_block_bonus(
+    projected_block_minutes: int,
+    projected_total_potential_block_minutes: int,
+    params: dict,
+) -> float:
+    preferred_min = int(params["soglia_blocco_preferito_min"])
+    preferred_max = int(params["soglia_blocco_preferito_max_min"])
+
+    if preferred_min <= projected_block_minutes <= preferred_max:
+        return float(params["bonus_blocco_target_2_3_ore"])
+
+    if (
+        projected_block_minutes < preferred_min
+        and preferred_min <= projected_total_potential_block_minutes <= preferred_max
+    ):
+        return float(params["bonus_blocco_potenziale_2_3_ore"])
+
+    return 0.0
+
+
+
+def _isolated_slot_penalty(
+    projected_block_minutes: int,
+    future_contiguous_minutes: int,
+    is_contiguous_extension: bool,
+    params: dict,
+) -> float:
+    if is_contiguous_extension:
+        return 0.0
+
+    if (
+        projected_block_minutes <= int(params["soglia_blocco_isolato_max_min"])
+        and future_contiguous_minutes == 0
+    ):
+        return float(params["penalita_blocco_isolato"])
+
+    return 0.0
+
+
+
+def _second_visit_penalty(
+    daily_blocks_before_slot: int,
+    is_contiguous_extension: bool,
+    params: dict,
+) -> tuple[float, bool]:
+    opens_new_daily_block = not is_contiguous_extension
+    if daily_blocks_before_slot >= 1 and opens_new_daily_block:
+        return float(params["penalita_seconda_visita_stesso_giorno"]), True
+    return 0.0, opens_new_daily_block
+
+
+
 def evaluate_candidate(
+    *,
     slot: Slot,
+    slot_index: int,
+    ordered_slots: List[Slot],
+    parsed: ParseResult,
     state: PersonState,
     daily_minutes_by_person_day: Dict[Tuple[str, str], int],
+    daily_block_count_by_person_day: Dict[Tuple[str, str], int],
     previous_assigned_slot_by_person: Dict[str, Optional[Slot]],
     current_block_minutes_by_person: Dict[str, int],
     config: dict,
@@ -344,7 +469,10 @@ def evaluate_candidate(
     """Compute the fairness score for one candidate on one slot."""
     params = config["parametri"]
 
-    daily_minutes_before_slot = daily_minutes_by_person_day.get((state.name, slot.day), 0)
+    daily_key = (state.name, slot.day)
+    daily_minutes_before_slot = daily_minutes_by_person_day.get(daily_key, 0)
+    daily_blocks_before_slot = daily_block_count_by_person_day.get(daily_key, 0)
+
     projected_effective_load = (
         state.historical_minutes + state.simulated_week_minutes + slot.duration_minutes
     ) / state.fairness_weight
@@ -356,14 +484,41 @@ def evaluate_candidate(
         person_name=state.name,
     )
 
+    previous_slot = previous_assigned_slot_by_person.get(state.name)
+    is_contiguous_extension = _is_same_day_contiguous(previous_slot, slot)
+
+    future_contiguous_minutes = _future_contiguous_minutes_if_candidate_keeps_going(
+        ordered_slots=ordered_slots,
+        slot_index=slot_index,
+        slot=slot,
+        person_name=state.name,
+        parsed=parsed,
+        params=params,
+    )
+    projected_total_potential_block_minutes = projected_block_minutes + future_contiguous_minutes
+
     block_penalty = _block_penalty(projected_block_minutes, params)
     day_penalty = _day_penalty(daily_minutes_before_slot, params)
+    continuity_bonus = _continuity_bonus(is_contiguous_extension, params)
+    preferred_block_bonus = _preferred_block_bonus(
+        projected_block_minutes, projected_total_potential_block_minutes, params
+    )
+    isolated_slot_penalty = _isolated_slot_penalty(
+        projected_block_minutes, future_contiguous_minutes, is_contiguous_extension, params
+    )
+    second_visit_penalty, opens_new_daily_block = _second_visit_penalty(
+        daily_blocks_before_slot, is_contiguous_extension, params
+    )
 
     score = (
         projected_effective_load
         + float(params["coeff_giornaliero"]) * daily_minutes_before_slot
         + block_penalty
         + day_penalty
+        + continuity_bonus
+        + preferred_block_bonus
+        + isolated_slot_penalty
+        + second_visit_penalty
     )
 
     return CandidateEvaluation(
@@ -374,8 +529,16 @@ def evaluate_candidate(
         projected_effective_load=projected_effective_load,
         daily_minutes_before_slot=daily_minutes_before_slot,
         projected_block_minutes=projected_block_minutes,
+        future_contiguous_minutes=future_contiguous_minutes,
+        projected_total_potential_block_minutes=projected_total_potential_block_minutes,
+        daily_blocks_before_slot=daily_blocks_before_slot,
+        opens_new_daily_block=opens_new_daily_block,
         block_penalty=block_penalty,
         day_penalty=day_penalty,
+        continuity_bonus=continuity_bonus,
+        preferred_block_bonus=preferred_block_bonus,
+        isolated_slot_penalty=isolated_slot_penalty,
+        second_visit_penalty=second_visit_penalty,
     )
 
 
@@ -385,7 +548,9 @@ def _candidate_sort_key(ev: CandidateEvaluation) -> tuple:
     return (
         ev.score,
         ev.projected_effective_load,
+        ev.daily_blocks_before_slot,
         ev.daily_minutes_before_slot,
+        -ev.projected_total_potential_block_minutes,
         ev.projected_block_minutes,
         ev.person_name.lower(),
     )
@@ -393,7 +558,6 @@ def _candidate_sort_key(ev: CandidateEvaluation) -> tuple:
 
 
 def _pad_list(values: List[str], target_len: int, fill_value: str = "") -> List[str]:
-    """Pad a list with empty strings until the desired length is reached."""
     if len(values) >= target_len:
         return values[:target_len]
     return values + [fill_value] * (target_len - len(values))
@@ -409,21 +573,11 @@ def recommend_week(
     state: Dict[str, PersonState],
     config: dict,
 ) -> tuple[List[RecommendationRow], List[ReviewOptionRow], List[CandidateEvaluation], Dict[str, PersonState]]:
-    """Run the greedy weekly sweep.
-
-    Returns:
-        recommendation_rows:
-            legacy-friendly full weekly view with all slots.
-        review_option_rows:
-            future-review-workbook support table (only slots needing coverage).
-        candidate_debug_rows:
-            full scoring audit trail for every evaluated candidate.
-        final_state_snapshot:
-            per-person state after simulated weekly assignments.
-    """
+    """Run the greedy weekly sweep with V3 heuristics."""
     validate_state_matches_parser(parsed.people, state)
 
     daily_minutes_by_person_day: Dict[Tuple[str, str], int] = {}
+    daily_block_count_by_person_day: Dict[Tuple[str, str], int] = {}
     previous_assigned_slot_by_person: Dict[str, Optional[Slot]] = {name: None for name in state}
     current_block_minutes_by_person: Dict[str, int] = {name: 0 for name in state}
 
@@ -432,12 +586,13 @@ def recommend_week(
     candidate_debug_rows: List[CandidateEvaluation] = []
 
     ordered_slots = sorted(parsed.slots, key=lambda s: (s.day_order, s.slot_order_within_day))
+    max_alternatives = int(config["parametri"].get("max_alternative_da_salvare", DEFAULT_MAX_ALTERNATIVES))
+    max_human_choices = 1 + max(0, min(max_alternatives, 2))
 
     for global_idx, slot in enumerate(ordered_slots, start=1):
         covered_by_franceliz = bool(parsed.franceliz_coverage.get(slot.slot_id, False))
         needs_coverage = not covered_by_franceliz
 
-        # Keep full-week completeness in the main recommendation CSV.
         if not needs_coverage:
             recommendation_rows.append(
                 RecommendationRow(
@@ -483,8 +638,12 @@ def recommend_week(
 
             candidate_eval = evaluate_candidate(
                 slot=slot,
+                slot_index=global_idx - 1,
+                ordered_slots=ordered_slots,
+                parsed=parsed,
                 state=person_state,
                 daily_minutes_by_person_day=daily_minutes_by_person_day,
+                daily_block_count_by_person_day=daily_block_count_by_person_day,
                 previous_assigned_slot_by_person=previous_assigned_slot_by_person,
                 current_block_minutes_by_person=current_block_minutes_by_person,
                 config=config,
@@ -493,17 +652,18 @@ def recommend_week(
             candidate_debug_rows.append(candidate_eval)
 
         candidate_evaluations.sort(key=_candidate_sort_key)
-        candidate_names_top3 = [ev.person_name for ev in candidate_evaluations[:MAX_REVIEW_HUMAN_CHOICES]]
-        candidate_scores_top3 = [f"{ev.score:.2f}" for ev in candidate_evaluations[:MAX_REVIEW_HUMAN_CHOICES]]
 
-        padded_names = _pad_list(candidate_names_top3, MAX_REVIEW_HUMAN_CHOICES)
-        padded_scores = _pad_list(candidate_scores_top3, MAX_REVIEW_HUMAN_CHOICES)
+        candidate_names = [ev.person_name for ev in candidate_evaluations[:max_human_choices]]
+        candidate_scores = [f"{ev.score:.2f}" for ev in candidate_evaluations[:max_human_choices]]
 
-        # Human review options are always: up to 3 valid candidates + SCOPERTO.
+        padded_names = _pad_list(candidate_names, 3)
+        padded_scores = _pad_list(candidate_scores, 3)
+
         review_option_names = padded_names + [REVIEW_SCOPERTO_LABEL]
         review_option_scores = padded_scores + [""]
 
         if not candidate_evaluations:
+            note = "Nessun candidato disponibile"
             recommendation_rows.append(
                 RecommendationRow(
                     slot_global_id=global_idx,
@@ -532,10 +692,9 @@ def recommend_week(
                     assegnato_finale="",
                     scelta_predefinita=REVIEW_SCOPERTO_LABEL,
                     stato_slot="scoperto",
-                    note="Nessun candidato disponibile",
+                    note=note,
                 )
             )
-
             review_option_rows.append(
                 ReviewOptionRow(
                     slot_global_id=global_idx,
@@ -556,7 +715,7 @@ def recommend_week(
                     score_opzione_3=review_option_scores[2],
                     score_opzione_4=review_option_scores[3],
                     scelta_predefinita=REVIEW_SCOPERTO_LABEL,
-                    note="Nessun candidato disponibile",
+                    note=note,
                 )
             )
             continue
@@ -567,12 +726,30 @@ def recommend_week(
         # Update simulation state immediately after the chosen recommendation.
         chosen_state = state[chosen.person_name]
         chosen_state.simulated_week_minutes += slot.duration_minutes
-        daily_minutes_by_person_day[(chosen.person_name, slot.day)] = (
-            daily_minutes_by_person_day.get((chosen.person_name, slot.day), 0)
-            + slot.duration_minutes
+
+        daily_key = (chosen.person_name, slot.day)
+        daily_minutes_by_person_day[daily_key] = (
+            daily_minutes_by_person_day.get(daily_key, 0) + slot.duration_minutes
         )
+
+        previous_slot = previous_assigned_slot_by_person.get(chosen.person_name)
+        extends_existing_block = _is_same_day_contiguous(previous_slot, slot)
+        if not extends_existing_block:
+            daily_block_count_by_person_day[daily_key] = (
+                daily_block_count_by_person_day.get(daily_key, 0) + 1
+            )
+
         previous_assigned_slot_by_person[chosen.person_name] = slot
         current_block_minutes_by_person[chosen.person_name] = chosen.projected_block_minutes
+
+        note_parts: List[str] = []
+        if chosen.second_visit_penalty > 0:
+            note_parts.append("seconda_visita_forzata")
+        if chosen.preferred_block_bonus < 0:
+            note_parts.append("blocco_2_3h_preferito")
+        if chosen.isolated_slot_penalty > 0:
+            note_parts.append("blocco_isolato")
+        note = "; ".join(note_parts)
 
         recommendation_rows.append(
             RecommendationRow(
@@ -602,7 +779,7 @@ def recommend_week(
                 assegnato_finale=chosen.person_name,
                 scelta_predefinita=chosen.person_name,
                 stato_slot="raccomandato",
-                note="",
+                note=note,
             )
         )
 
@@ -626,7 +803,7 @@ def recommend_week(
                 score_opzione_3=review_option_scores[2],
                 score_opzione_4=review_option_scores[3],
                 scelta_predefinita=chosen.person_name,
-                note="",
+                note=note,
             )
         )
 
@@ -639,7 +816,6 @@ def recommend_week(
 
 
 def export_recommendations_csv(rows: Iterable[RecommendationRow], output_path: str | Path) -> None:
-    """Export the full weekly recommendation table."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -683,7 +859,6 @@ def export_recommendations_csv(rows: Iterable[RecommendationRow], output_path: s
 
 
 def export_review_options_csv(rows: Iterable[ReviewOptionRow], output_path: str | Path) -> None:
-    """Export the compact support table for the future human-review workbook."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -719,7 +894,6 @@ def export_review_options_csv(rows: Iterable[ReviewOptionRow], output_path: str 
 
 
 def export_candidate_debug_csv(rows: Iterable[CandidateEvaluation], output_path: str | Path) -> None:
-    """Export full candidate score breakdown for auditing/debugging."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -734,8 +908,16 @@ def export_candidate_debug_csv(rows: Iterable[CandidateEvaluation], output_path:
                 "projected_effective_load",
                 "daily_minutes_before_slot",
                 "projected_block_minutes",
+                "future_contiguous_minutes",
+                "projected_total_potential_block_minutes",
+                "daily_blocks_before_slot",
+                "opens_new_daily_block",
                 "block_penalty",
                 "day_penalty",
+                "continuity_bonus",
+                "preferred_block_bonus",
+                "isolated_slot_penalty",
+                "second_visit_penalty",
             ],
         )
         writer.writeheader()
@@ -749,8 +931,16 @@ def export_candidate_debug_csv(rows: Iterable[CandidateEvaluation], output_path:
                     "projected_effective_load": f"{row.projected_effective_load:.4f}",
                     "daily_minutes_before_slot": row.daily_minutes_before_slot,
                     "projected_block_minutes": row.projected_block_minutes,
+                    "future_contiguous_minutes": row.future_contiguous_minutes,
+                    "projected_total_potential_block_minutes": row.projected_total_potential_block_minutes,
+                    "daily_blocks_before_slot": row.daily_blocks_before_slot,
+                    "opens_new_daily_block": row.opens_new_daily_block,
                     "block_penalty": f"{row.block_penalty:.4f}",
                     "day_penalty": f"{row.day_penalty:.4f}",
+                    "continuity_bonus": f"{row.continuity_bonus:.4f}",
+                    "preferred_block_bonus": f"{row.preferred_block_bonus:.4f}",
+                    "isolated_slot_penalty": f"{row.isolated_slot_penalty:.4f}",
+                    "second_visit_penalty": f"{row.second_visit_penalty:.4f}",
                 }
             )
 
@@ -761,7 +951,6 @@ def export_people_summary_csv(
     final_state: Dict[str, PersonState],
     output_path: str | Path,
 ) -> None:
-    """Export before/after simulation summary per person."""
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -802,7 +991,6 @@ def export_people_summary_csv(
 
 
 def _clone_state(state: Dict[str, PersonState]) -> Dict[str, PersonState]:
-    """Return a mutable clone so simulation never mutates the original loaded state."""
     return {
         name: PersonState(
             name=person.name,
@@ -824,7 +1012,6 @@ def run_engine(
     output_dir: str | Path,
     sheet_name: Optional[str] = None,
 ) -> None:
-    """High-level orchestration used by the CLI entry point."""
     parsed = parse_weekly_workbook(workbook_path, sheet_name=sheet_name)
     config = load_fairness_config(config_path)
     initial_state = load_people_state(state_csv_path, config)
@@ -849,7 +1036,7 @@ def run_engine(
     uncovered = sum(1 for row in recommendations if row.stato_slot == "scoperto")
 
     print(
-        "Fairness engine V2 completed successfully: "
+        "Fairness engine V3 completed successfully: "
         f"{len(recommendations)} total slots, "
         f"{covered} covered by FRANCELIZ, "
         f"{recommended} recommended, "
@@ -865,7 +1052,7 @@ def run_engine(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Generate weekly Centralino recommendations using fairness engine V2."
+        description="Generate weekly Centralino recommendations using fairness engine V3."
     )
     parser.add_argument("workbook_path", help="Path to the weekly .xlsx workbook")
     parser.add_argument(

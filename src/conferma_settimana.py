@@ -1,22 +1,20 @@
+
 from __future__ import annotations
 
-"""Confirmation/update script for weekly Centralino assignments (V2).
+"""Confirmation/update script for weekly Centralino assignments (V3).
 
-V2 adapts the confirmation phase to the new human-friendly workflow:
-1. The fairness engine computes valid candidate options per slot.
-2. build_review_workbook.py generates ``review_settimana.xlsx`` with a dedicated
-   sheet ``Selezione_Umana`` containing Excel dropdowns.
-3. A human coordinator selects the final assignee directly in that workbook.
-4. This script reads the reviewed workbook, validates the choices again against
-   the real weekly availability workbook, and only then updates historical state.
+V3 adapts the confirmation phase to the upgraded human-review workflow:
+1. The coordinator edits choices directly inside `Vista_Preview`.
+2. `Selezione_Umana` is now a hidden technical mirror sheet, fed by formulas.
+3. Special events are valid final selections and must *not* accumulate minutes.
+4. Historical state must still be updated only after strong validation.
+5. V3.1 bugfix: validation now reads parser availability using the correct
+   nested-dict shape `parsed.availability[person_name][slot_id]`.
 
-Design goals
-------------
-- Preserve the strong separation between recommendation and confirmation.
-- Trust the human-reviewed workbook only after validating it against source of truth.
-- Keep the updated state in a *new* file by default.
-- Produce an explicit applied log for traceability.
-- Fail loudly on inconsistent or impossible final selections.
+This version stays minimally invasive:
+- parser contract unchanged
+- fairness contract unchanged
+- downstream launcher flow unchanged
 """
 
 from dataclasses import dataclass
@@ -34,6 +32,12 @@ from fairness_engine import PersonState, load_fairness_config, load_people_state
 
 SELECTION_SHEET_DEFAULT = "Selezione_Umana"
 SCOPERTO_LABEL = "SCOPERTO"
+SPECIAL_EVENT_LABELS = {
+    "Tertulia con Ospite",
+    "JUMP",
+    "Festeggiamento",
+    "Evento Speciale",
+}
 
 REVIEW_REQUIRED_COLUMNS = {
     "slot_global_id",
@@ -53,10 +57,18 @@ REVIEW_REQUIRED_COLUMNS = {
     "note",
 }
 
+REVIEW_OPTIONAL_COLUMNS = {
+    "evento_speciale_1",
+    "evento_speciale_2",
+    "evento_speciale_3",
+    "evento_speciale_4",
+    "preview_cell_ref",
+}
+
 
 @dataclass(frozen=True)
 class ReviewSelectionRow:
-    """One row extracted from the Selezione_Umana worksheet."""
+    """One row extracted from the hidden Selezione_Umana worksheet."""
 
     slot_global_id: int
     slot_id: str
@@ -70,6 +82,11 @@ class ReviewSelectionRow:
     opzione_4: str
     scelta_finale: str
     note: str
+    evento_speciale_1: str = ""
+    evento_speciale_2: str = ""
+    evento_speciale_3: str = ""
+    evento_speciale_4: str = ""
+    preview_cell_ref: str = ""
 
 
 @dataclass(frozen=True)
@@ -83,7 +100,7 @@ class AppliedAssignment:
     durata_min: int
     raccomandato: str
     assegnato_finale: str
-    tipo_conferma: str  # confermato_raccomandato / modifica_manual / lasciato_scoperto
+    tipo_conferma: str
     note: str
 
 
@@ -96,16 +113,16 @@ def _normalize_text(value: object) -> str:
     return "" if value is None else str(value).strip()
 
 
-
 def load_review_selection_rows(
     review_workbook_path: str | Path,
     selection_sheet_name: str = SELECTION_SHEET_DEFAULT,
 ) -> List[ReviewSelectionRow]:
     """Read human selections from the review workbook.
 
-    The review workbook is the output of build_review_workbook.py. We read only
-    the dedicated sheet intended for human intervention and intentionally ignore
-    preview/support sheets for confirmation purposes.
+    Important:
+    - We intentionally read the hidden technical mirror sheet, not Vista_Preview.
+    - Workbook is opened with data_only=True so formula-fed mirror values are read
+      as resolved values after the coordinator saves the file in Excel.
     """
     review_workbook_path = Path(review_workbook_path)
     if not review_workbook_path.exists():
@@ -114,7 +131,8 @@ def load_review_selection_rows(
     wb = load_workbook(review_workbook_path, data_only=True)
     if selection_sheet_name not in wb.sheetnames:
         raise ValueError(
-            f"Sheet '{selection_sheet_name}' not found in review workbook. Available sheets: {wb.sheetnames}"
+            f"Sheet '{selection_sheet_name}' not found in review workbook. "
+            f"Available sheets: {wb.sheetnames}"
         )
 
     ws = wb[selection_sheet_name]
@@ -147,15 +165,21 @@ def load_review_selection_rows(
             slot_global_id = int(values[header_map["slot_global_id"]])
         except ValueError as exc:
             raise ValueError(
-                f"Selection sheet row {excel_row_idx}: invalid slot_global_id '{values[header_map['slot_global_id']]}'"
+                f"Selection sheet row {excel_row_idx}: invalid slot_global_id "
+                f"'{values[header_map['slot_global_id']]}'"
             ) from exc
 
         try:
             durata_min = int(values[header_map["durata_min"]])
         except ValueError as exc:
             raise ValueError(
-                f"Selection sheet row {excel_row_idx}: invalid durata_min '{values[header_map['durata_min']]}'"
+                f"Selection sheet row {excel_row_idx}: invalid durata_min "
+                f"'{values[header_map['durata_min']]}'"
             ) from exc
+
+        def _opt(name: str) -> str:
+            idx = header_map.get(name)
+            return values[idx] if idx is not None and idx < len(values) else ""
 
         rows.append(
             ReviewSelectionRow(
@@ -171,6 +195,11 @@ def load_review_selection_rows(
                 opzione_4=values[header_map["opzione_4"]],
                 scelta_finale=values[header_map["scelta_finale"]],
                 note=values[header_map["note"]],
+                evento_speciale_1=_opt("evento_speciale_1"),
+                evento_speciale_2=_opt("evento_speciale_2"),
+                evento_speciale_3=_opt("evento_speciale_3"),
+                evento_speciale_4=_opt("evento_speciale_4"),
+                preview_cell_ref=_opt("preview_cell_ref"),
             )
         )
 
@@ -193,22 +222,25 @@ def validate_review_selection_against_workbook(
     parsed: ParseResult,
     state: Dict[str, PersonState],
 ) -> None:
-    """Validate the human-reviewed workbook before touching historical state.
+    """Validate the reviewed workbook before touching historical state.
 
     Validation rules
     ----------------
     1. Every slot requiring human coverage must appear exactly once.
-    2. Each selection must be one of the slot-specific options shown in Excel.
-    3. If the final choice is a person, that person must:
+    2. Each final selection must be one of the slot-specific allowed choices.
+    3. Person selections must:
        - exist in state,
-       - exist as a regular person in the parsed workbook,
+       - exist as regular person in the parsed workbook,
        - be active,
        - be available in that exact slot.
-    4. SCOPERTO is always allowed as explicit human decision.
+    4. SCOPERTO is valid.
+    5. Special events are valid but must never accrue minutes.
     """
     parsed_slot_ids = {slot.slot_id for slot in parsed.slots}
     slots_requiring_coverage = {
-        slot.slot_id for slot in parsed.slots if not parsed.franceliz_coverage.get(slot.slot_id, False)
+        slot.slot_id
+        for slot in parsed.slots
+        if not parsed.franceliz_coverage.get(slot.slot_id, False)
     }
     parsed_people_names = {person.name for person in parsed.people}
 
@@ -222,7 +254,8 @@ def validate_review_selection_against_workbook(
     extra_in_review = sorted(review_slot_ids - slots_requiring_coverage)
     if missing_in_review:
         errors.append(
-            "Review workbook is missing slots that require coverage: " + ", ".join(missing_in_review)
+            "Review workbook is missing slots that require coverage: "
+            + ", ".join(missing_in_review)
         )
     if extra_in_review:
         errors.append(
@@ -239,60 +272,87 @@ def validate_review_selection_against_workbook(
         seen_slot_ids.add(slot_id)
 
         if slot_id not in parsed_slot_ids:
-            errors.append(f"Row {idx}: unknown slot_id '{slot_id}' not found in weekly workbook.")
+            errors.append(
+                f"Row {idx}: unknown slot_id '{slot_id}' not found in weekly workbook."
+            )
             continue
 
         if parsed.franceliz_coverage.get(slot_id, False):
             errors.append(
-                f"Row {idx}, slot '{slot_id}': slot is covered by FRANCELIZ and should not appear in Selezione_Umana."
+                f"Row {idx}, slot '{slot_id}': slot is covered by FRANCELIZ and "
+                "should not appear in Selezione_Umana."
             )
             continue
 
         valid_options = [
             opt for opt in [row.opzione_1, row.opzione_2, row.opzione_3, row.opzione_4] if opt
         ]
+        valid_options.extend(
+            [
+                opt
+                for opt in [
+                    row.evento_speciale_1,
+                    row.evento_speciale_2,
+                    row.evento_speciale_3,
+                    row.evento_speciale_4,
+                ]
+                if opt
+            ]
+        )
+
         if row.opzione_4 != SCOPERTO_LABEL:
             errors.append(
-                f"Row {idx}, slot '{slot_id}': opzione_4 must be '{SCOPERTO_LABEL}', got '{row.opzione_4}'."
+                f"Row {idx}, slot '{slot_id}': opzione_4 must be '{SCOPERTO_LABEL}', "
+                f"got '{row.opzione_4}'."
             )
 
         if not row.scelta_finale:
             errors.append(
-                f"Row {idx}, slot '{slot_id}': scelta_finale is blank. Use one of the dropdown options explicitly."
+                f"Row {idx}, slot '{slot_id}': scelta_finale is blank. Use one of the "
+                "dropdown options explicitly."
             )
             continue
 
         if row.scelta_finale not in valid_options:
             errors.append(
-                f"Row {idx}, slot '{slot_id}': scelta_finale '{row.scelta_finale}' is not among allowed options {valid_options}."
+                f"Row {idx}, slot '{slot_id}': scelta_finale '{row.scelta_finale}' "
+                f"is not among allowed options {valid_options}."
             )
             continue
 
         if row.scelta_finale == SCOPERTO_LABEL:
             continue
 
+        if row.scelta_finale in SPECIAL_EVENT_LABELS:
+            continue
+
         if row.scelta_finale not in state:
             errors.append(
-                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' does not exist in stato_persone.csv."
+                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' "
+                "does not exist in stato_persone.csv."
             )
             continue
 
         if row.scelta_finale not in parsed_people_names:
             errors.append(
-                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' is not present as a regular person in the workbook."
+                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' "
+                "is not present as a regular person in the workbook."
             )
             continue
 
         if not state[row.scelta_finale].active:
             errors.append(
-                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' is marked inactive in stato_persone.csv."
+                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' "
+                "is marked inactive in stato_persone.csv."
             )
             continue
 
-        is_available = parsed.availability[row.scelta_finale].get(slot_id, False)
+        person_availability = parsed.availability.get(row.scelta_finale, {})
+        is_available = bool(person_availability.get(slot_id, False))
         if not is_available:
             errors.append(
-                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' is not available in the weekly workbook for that slot."
+                f"Row {idx}, slot '{slot_id}': final assignee '{row.scelta_finale}' "
+                "is not available in the weekly workbook."
             )
 
     if errors:
@@ -300,14 +360,14 @@ def validate_review_selection_against_workbook(
 
 
 # ---------------------------------------------------------------------------
-# Confirmation and state update
+# State update
 # ---------------------------------------------------------------------------
 
 
 def apply_confirmed_assignments(
     rows: Iterable[ReviewSelectionRow], state: Dict[str, PersonState]
 ) -> List[AppliedAssignment]:
-    """Apply human-confirmed final selections to the in-memory historical state."""
+    """Apply human-confirmed final selections to in-memory historical state."""
     applied: List[AppliedAssignment] = []
 
     for row in rows:
@@ -323,8 +383,24 @@ def apply_confirmed_assignments(
                     ora_fine=row.ora_fine,
                     durata_min=row.durata_min,
                     raccomandato=recommended,
-                    assegnato_finale="",
+                    assegnato_finale=SCOPERTO_LABEL,
                     tipo_conferma="lasciato_scoperto",
+                    note=row.note,
+                )
+            )
+            continue
+
+        if assigned_final in SPECIAL_EVENT_LABELS:
+            applied.append(
+                AppliedAssignment(
+                    slot_id=row.slot_id,
+                    giorno=row.giorno,
+                    ora_inizio=row.ora_inizio,
+                    ora_fine=row.ora_fine,
+                    durata_min=row.durata_min,
+                    raccomandato=recommended,
+                    assegnato_finale=assigned_final,
+                    tipo_conferma="evento_speciale",
                     note=row.note,
                 )
             )
@@ -370,7 +446,6 @@ def backup_file(source_path: str | Path, backup_dir: str | Path) -> Path:
     return destination
 
 
-
 def write_updated_state_csv(state: Dict[str, PersonState], output_path: str | Path) -> None:
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -395,8 +470,9 @@ def write_updated_state_csv(state: Dict[str, PersonState], output_path: str | Pa
             )
 
 
-
-def write_applied_assignments_csv(applied: Iterable[AppliedAssignment], output_path: str | Path) -> None:
+def write_applied_assignments_csv(
+    applied: Iterable[AppliedAssignment], output_path: str | Path
+) -> None:
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -420,7 +496,6 @@ def write_applied_assignments_csv(applied: Iterable[AppliedAssignment], output_p
             writer.writerow(row.__dict__)
 
 
-
 def write_update_summary_csv(
     applied: Iterable[AppliedAssignment],
     updated_state: Dict[str, PersonState],
@@ -432,7 +507,7 @@ def write_update_summary_csv(
 
     delta_by_person: Dict[str, int] = {name: 0 for name in updated_state}
     for row in applied:
-        if row.assegnato_finale:
+        if row.assegnato_finale in delta_by_person:
             delta_by_person[row.assegnato_finale] += row.durata_min
 
     with output_path.open("w", encoding="utf-8", newline="") as f:
@@ -465,7 +540,6 @@ def write_update_summary_csv(
             )
 
 
-
 def write_review_selections_snapshot_csv(
     rows: Iterable[ReviewSelectionRow], output_path: str | Path
 ) -> None:
@@ -489,12 +563,16 @@ def write_review_selections_snapshot_csv(
                 "opzione_4",
                 "scelta_finale",
                 "note",
+                "evento_speciale_1",
+                "evento_speciale_2",
+                "evento_speciale_3",
+                "evento_speciale_4",
+                "preview_cell_ref",
             ],
         )
         writer.writeheader()
         for row in rows:
             writer.writerow(row.__dict__)
-
 
 
 def clone_state(state: Dict[str, PersonState]) -> Dict[str, PersonState]:
@@ -551,12 +629,17 @@ def run_conferma(
         applied, updated_state, original_state, output_dir / "people_summary_post_conferma.csv"
     )
 
-    assigned = sum(1 for row in applied if row.assegnato_finale)
-    uncovered = sum(1 for row in applied if not row.assegnato_finale)
+    assigned = sum(
+        1 for row in applied if row.assegnato_finale not in {SCOPERTO_LABEL, *SPECIAL_EVENT_LABELS}
+    )
+    uncovered = sum(1 for row in applied if row.assegnato_finale == SCOPERTO_LABEL)
+    special_events = sum(1 for row in applied if row.assegnato_finale in SPECIAL_EVENT_LABELS)
 
     print(
-        "Conferma V2 completed successfully: "
-        f"{assigned} confirmed assignments applied, {uncovered} human-reviewed slots left uncovered."
+        "Conferma V3 completed successfully: "
+        f"{assigned} confirmed person-assignments, "
+        f"{special_events} special-event slots, "
+        f"{uncovered} uncovered slots."
     )
     print(f"Outputs written to: {output_dir.resolve()}")
 
@@ -604,7 +687,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--selection-sheet-name",
         default=SELECTION_SHEET_DEFAULT,
-        help=f"Worksheet inside the review workbook containing the human dropdown choices. Default: {SELECTION_SHEET_DEFAULT}",
+        help=(
+            "Worksheet inside the review workbook containing the mirrored human "
+            f"choices. Default: {SELECTION_SHEET_DEFAULT}"
+        ),
     )
     parser.add_argument(
         "--no-backup",
@@ -612,7 +698,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Disable backup copy of the original state CSV.",
     )
     return parser
-
 
 
 def main() -> None:
